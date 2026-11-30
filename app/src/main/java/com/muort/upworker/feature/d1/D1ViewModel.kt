@@ -42,6 +42,18 @@ class D1ViewModel @Inject constructor(
     private val _queryResult = MutableStateFlow<UiState<D1QueryResult>>(UiState.Idle)
     val queryResult: StateFlow<UiState<D1QueryResult>> = _queryResult
 
+    /** 当前选中的数据库 ID，跨页面返回 / View 重建后仍可恢复选中状态 */
+    private val _selectedDatabaseId = MutableStateFlow<String?>(null)
+    val selectedDatabaseId: StateFlow<String?> = _selectedDatabaseId
+
+    /** 当前 _tables 中缓存的是哪个数据库的表列表 */
+    var tablesDatabaseId: String? = null
+        private set
+
+    fun selectDatabase(databaseId: String?) {
+        _selectedDatabaseId.value = databaseId
+    }
+
     fun loadDatabases(account: Account) {
         _databases.value = UiState.Loading
         viewModelScope.launch {
@@ -59,7 +71,13 @@ class D1ViewModel @Inject constructor(
         }
     }
 
-    fun loadTables(account: Account, databaseId: String) {
+    fun loadTables(account: Account, databaseId: String, force: Boolean = false) {
+        // 同一数据库且已有成功结果时直接复用，避免返回页面 / View 重建造成重复请求和列表闪空
+        if (!force && tablesDatabaseId == databaseId && _tables.value is UiState.Success) {
+            Timber.d("Reuse cached D1 tables: databaseId=%s", databaseId)
+            return
+        }
+        tablesDatabaseId = databaseId
         _tables.value = UiState.Loading
         viewModelScope.launch {
             _tables.value = when (val result = d1Repository.listTables(account, databaseId)) {

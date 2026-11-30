@@ -1,4 +1,4 @@
-﻿package com.muort.upworker.feature.d1
+﻿package com.muort.upworker.feature.d1
 
 import com.muort.upworker.core.util.notifyListChanged
 
@@ -42,6 +42,9 @@ class D1ManagerFragment : Fragment() {
     private var isUserSqlExecution = false
     private var isTableDataLoad = false
     private var isDataViewMode = false // 是否处于数据查看模式
+
+    /** 已经触发过数据库加载的账号，避免 View 重建（如从数据查看页返回）时重复刷新 */
+    private var loadedAccountId: String? = null
 
     private lateinit var databaseAdapter: DatabaseAdapter
     private lateinit var tableAdapter: TableAdapter
@@ -117,6 +120,9 @@ class D1ManagerFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         setupAdapters()
         setupClickListeners()
+        // 从数据查看页返回时 View 会被重建，这里先恢复成表列表布局，
+        // 数据由 ViewModel 中的缓存状态回填，不会触发重新请求
+        switchToTableListMode()
         observeViewModel()
     }
 
@@ -124,12 +130,13 @@ class D1ManagerFragment : Fragment() {
         databaseAdapter = DatabaseAdapter(
             onDatabaseClick = { db ->
                 currentDatabase = db
-                // 清空之前的表列表
+                viewModel.selectDatabase(db.uuid)
+                // 切换数据库时清空旧表列表，再强制拉取新数据库的表
                 tableAdapter.submitList(emptyList())
                 binding.tableEmptyText.visibility = View.GONE
-                // 只有点击数据库时才加载数据表
-                currentAccount?.let { viewModel.loadTables(it, db.uuid) }
                 switchToTableListMode()
+                binding.tableTitleText.text = getString(R.string.d1_tables_title_with_db, db.name)
+                currentAccount?.let { viewModel.loadTables(it, db.uuid, force = true) }
             },
             onDeleteClick = { db ->
                 showDeleteDatabaseDialog(db)
@@ -168,7 +175,14 @@ class D1ManagerFragment : Fragment() {
             accountViewModel.defaultAccount.collectLatest { account ->
                 if (account != null) {
                     currentAccount = account
-                    viewModel.loadDatabases(account)
+                    // 只有账号真正变化、或上次加载失败/尚未加载时才请求，
+                    // 从数据查看页返回时直接复用 ViewModel 中的已有状态
+                    if (loadedAccountId != account.accountId ||
+                        viewModel.databases.value !is com.muort.upworker.core.model.UiState.Success
+                    ) {
+                        loadedAccountId = account.accountId
+                        viewModel.loadDatabases(account)
+                    }
                 }
             }
         }
@@ -179,9 +193,8 @@ class D1ManagerFragment : Fragment() {
                     databaseAdapter.submitList(dbList)
                     binding.databaseEmptyText.visibility = if (dbList.isEmpty()) View.VISIBLE else View.GONE
                     binding.databaseProgressBar.visibility = View.GONE
-                    // 不再自动选中数据库，也不自动加载表
-                    tableAdapter.submitList(emptyList())
-                    binding.tableTitleText.setText(R.string.d1_tables_title)
+                    // 恢复之前选中的数据库及其表列表，而不是清空右栏
+                    restoreSelectedDatabase(dbList)
                 } else if (state is com.muort.upworker.core.model.UiState.Loading) {
                     binding.databaseProgressBar.visibility = View.VISIBLE
                 } else if (state is com.muort.upworker.core.model.UiState.Error) {
@@ -253,7 +266,7 @@ class D1ManagerFragment : Fragment() {
                         val account = currentAccount
                         val db = currentDatabase
                         if (account != null && db != null) {
-                            viewModel.loadTables(account, db.uuid)
+                            viewModel.loadTables(account, db.uuid, force = true)
                             // 可选：如有表选中，刷新表数据
                             currentTable?.let { loadTableData(it) }
                         }
@@ -273,6 +286,31 @@ class D1ManagerFragment : Fragment() {
                 }
             }
         }
+    }
+
+    /**
+     * 数据库列表刷新后，恢复之前选中的数据库与右栏表列表。
+     * 如果该数据库已不存在，则重置右栏。
+     */
+    private fun restoreSelectedDatabase(dbList: List<D1Database>) {
+        val selectedId = viewModel.selectedDatabaseId.value ?: currentDatabase?.uuid
+        val selected = selectedId?.let { id -> dbList.firstOrNull { it.uuid == id } }
+        if (selected == null) {
+            if (viewModel.selectedDatabaseId.value != null || currentDatabase != null) {
+                viewModel.selectDatabase(null)
+                currentDatabase = null
+                currentTable = null
+                tableAdapter.submitList(emptyList())
+                binding.tableEmptyText.visibility = View.GONE
+                binding.tableTitleText.setText(R.string.d1_tables_title)
+            }
+            return
+        }
+        currentDatabase = selected
+        binding.tableTitleText.text = getString(R.string.d1_tables_title_with_db, selected.name)
+        val account = currentAccount ?: return
+        // loadTables 内部会复用同一数据库已成功加载的缓存，返回页面时不会重新请求
+        viewModel.loadTables(account, selected.uuid)
     }
 
     private fun showAddDatabaseDialog() {
@@ -354,7 +392,7 @@ class D1ManagerFragment : Fragment() {
                 val sql = "DROP TABLE IF EXISTS `${table.name}`;"
                 viewModel.executeQuery(account, db.uuid, sql)
                 // 删除后刷新表列表
-                viewModel.loadTables(account, db.uuid)
+                viewModel.loadTables(account, db.uuid, force = true)
                 Snackbar.make(requireView(), getString(R.string.d1_table_deleted), Snackbar.LENGTH_SHORT).show()
                 dialog.dismiss()
             }
