@@ -72,6 +72,18 @@ interface CloudFlareApi {
         @Query("per_page") perPage: Int = 50,
         @Query("page") page: Int = 1
     ): Response<CloudFlareResponse<List<AccountInfo>>>
+
+    /**
+     * 账户订阅列表，用于识别 Workers Paid 与 Zone 套餐
+     * https://developers.cloudflare.com/api/resources/accounts/subresources/subscriptions/methods/list/
+     */
+    @GET("accounts/{account_id}/subscriptions")
+    suspend fun listSubscriptions(
+        @Header("Authorization") token: String?,
+        @Header("X-Auth-Email") email: String?,
+        @Header("X-Auth-Key") apiKey: String?,
+        @Path("account_id") accountId: String
+    ): Response<CloudFlareResponse<List<CloudflareSubscription>>>
     
     // ==================== Workers ====================
     
@@ -1361,6 +1373,19 @@ interface CloudFlareApi {
         @Header("X-Auth-Key") apiKey: String?,
         @Body request: AnalyticsGraphQLRequest
     ): Response<AccountAnalyticsGraphQLResponse>
+
+    /**
+     * GraphQL Analytics API - 免费额度用量
+     * 按每日 / 每月固定周期查询 Workers / KV / D1 / R2 / Workers AI / Queues / Durable Objects 用量
+     * https://developers.cloudflare.com/analytics/graphql-api/
+     */
+    @POST("graphql")
+    suspend fun queryFreeTierUsage(
+        @Header("Authorization") token: String?,
+        @Header("X-Auth-Email") email: String?,
+        @Header("X-Auth-Key") apiKey: String?,
+        @Body request: AnalyticsGraphQLRequest
+    ): Response<FreeTierGraphQLResponse>
 
     /**
      * GraphQL Analytics API - Gateway DNS 查询分析

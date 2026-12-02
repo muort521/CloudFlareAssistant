@@ -1322,6 +1322,162 @@ data class AccountAnalyticsOverview(
     val kvWrites: Long = 0,
     val kvStorageBytes: Long = 0,
     val kvNamespaceCount: Int = 0,
+    // === 免费额度使用情况（按每日 / 每月固定周期统计） ===
+    val freeTierUsages: List<FreeQuotaUsageItem> = emptyList(),
+    val quotaProfile: QuotaPlanProfile = QuotaPlanProfile.FREE,
+)
+
+/**
+ * 免费额度类型（Cloudflare Workers 开发者平台）
+ */
+enum class FreeQuotaType {
+    WORKERS_REQUESTS,
+    WORKERS_AI_NEURONS,
+    KV_READS,
+    KV_WRITES,
+    KV_DELETES,
+    KV_LISTS,
+    KV_STORAGE,
+    D1_ROWS_READ,
+    D1_ROWS_WRITTEN,
+    D1_STORAGE,
+    R2_STORAGE,
+    R2_CLASS_A_OPERATIONS,
+    R2_CLASS_B_OPERATIONS,
+    QUEUES_OPERATIONS,
+    DURABLE_OBJECTS_REQUESTS,
+    DURABLE_OBJECTS_DURATION,
+    DURABLE_OBJECTS_STORAGE,
+    VECTORIZE_QUERIED_DIMENSIONS,
+    VECTORIZE_STORED_DIMENSIONS,
+    PAGES_BUILDS,
+    WORKERS_BUILDS_MINUTES
+}
+
+/**
+ * 免费额度计量单位
+ */
+enum class FreeQuotaUnit {
+    REQUESTS,
+    OPERATIONS,
+    ROWS,
+    NEURONS,
+    DIMENSIONS,
+    BUILDS,
+    BYTES,
+    GB_SECONDS,
+    MINUTES
+}
+
+/**
+ * 额度所属套餐类型
+ */
+enum class QuotaPlanProfile {
+    FREE,
+    WORKERS_PAID,
+    /** Zone 为 Pro/Business，但未开通 Workers Paid */
+    MIXED,
+    UNKNOWN
+}
+
+/**
+ * 额度统计周期
+ */
+enum class FreeQuotaPeriod {
+    DAY,
+    MONTH
+}
+
+/**
+ * 单项免费额度使用情况
+ * usage 为 null 表示 Cloudflare 暂未提供该额度的公开用量接口或本次获取失败
+ * hardLimit 为 true 表示超出后服务会被限制；false 表示超出后按量计费
+ */
+data class FreeQuotaUsageItem(
+    val type: FreeQuotaType,
+    val usage: Long?,
+    val limit: Long,
+    val unit: FreeQuotaUnit,
+    val period: FreeQuotaPeriod? = null,
+    val hardLimit: Boolean = true
+)
+
+/**
+ * 免费额度查询结果（包含套餐识别结果）
+ */
+data class FreeTierUsageResult(
+    val items: List<FreeQuotaUsageItem> = emptyList(),
+    val profile: QuotaPlanProfile = QuotaPlanProfile.UNKNOWN
+)
+
+/**
+ * Cloudflare 订阅信息（用于识别 Workers Paid / Zone 套餐）
+ */
+data class CloudflareSubscription(
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("state") val state: String? = null,
+    @SerializedName("rate_plan") val ratePlan: SubscriptionRatePlan? = null
+)
+
+data class SubscriptionRatePlan(
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("name") val name: String? = null
+)
+
+/**
+ * 免费额度 GraphQL 响应
+ */
+data class FreeTierGraphQLResponse(
+    @SerializedName("data") val data: FreeTierData?,
+    @SerializedName("errors") val errors: List<GraphQLError>?
+)
+
+data class FreeTierData(
+    @SerializedName("viewer") val viewer: FreeTierViewer?
+)
+
+data class FreeTierViewer(
+    @SerializedName("accounts") val accounts: List<FreeTierAccount>?
+)
+
+data class FreeTierAccount(
+    @SerializedName("workers") val workers: List<QuotaGroup>? = null,
+    @SerializedName("kv") val kv: List<QuotaGroup>? = null,
+    @SerializedName("kvStorage") val kvStorage: List<QuotaGroup>? = null,
+    @SerializedName("d1") val d1: List<QuotaGroup>? = null,
+    @SerializedName("r2Ops") val r2Ops: List<QuotaGroup>? = null,
+    @SerializedName("r2Storage") val r2Storage: List<QuotaGroup>? = null,
+    @SerializedName("ai") val ai: List<QuotaGroup>? = null,
+    @SerializedName("queues") val queues: List<QuotaGroup>? = null,
+    @SerializedName("doRequests") val doRequests: List<QuotaGroup>? = null,
+    @SerializedName("doStorage") val doStorage: List<QuotaGroup>? = null,
+    @SerializedName("doDuration") val doDuration: List<QuotaGroup>? = null,
+    @SerializedName("pages") val pages: List<QuotaGroup>? = null
+)
+
+data class QuotaGroup(
+    @SerializedName("sum") val sum: QuotaSum? = null,
+    @SerializedName("max") val max: QuotaMax? = null,
+    @SerializedName("dimensions") val dimensions: QuotaDimensions? = null
+)
+
+data class QuotaSum(
+    @SerializedName("requests") val requests: Long? = null,
+    @SerializedName("rowsRead") val rowsRead: Long? = null,
+    @SerializedName("rowsWritten") val rowsWritten: Long? = null,
+    @SerializedName("totalNeurons") val totalNeurons: Double? = null,
+    @SerializedName("billableOperations") val billableOperations: Long? = null,
+    @SerializedName("gbSeconds") val gbSeconds: Double? = null
+)
+
+data class QuotaMax(
+    @SerializedName("byteCount") val byteCount: Long? = null,
+    @SerializedName("payloadSize") val payloadSize: Long? = null,
+    @SerializedName("storedBytes") val storedBytes: Long? = null
+)
+
+data class QuotaDimensions(
+    @SerializedName("actionType") val actionType: String? = null
 )
 
 /**

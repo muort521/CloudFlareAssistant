@@ -39,7 +39,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginEnd="8dp"
-                android:checked="true"
+                android:checked="false"
                 android:minWidth="0dp"
                 android:minHeight="0dp" />
 
@@ -1550,6 +1550,36 @@
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:layout_gravity="center"
                     android:layout_marginTop="4dp" />
+
+                <!-- 免费额度使用情况 -->
+                <TextView
+                    android:id="@+id/analyticsFreeTierSectionTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/free_tier_section_title"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:textColor="?attr/colorOnSurface"
+                    android:layout_marginTop="16dp"
+                    android:layout_marginBottom="4dp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/analyticsFreeTierHintText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/free_tier_hint"
+                    android:textSize="11sp"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:layout_marginBottom="4dp"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/analyticsFreeTierContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone" />
 
             </LinearLayout>
 

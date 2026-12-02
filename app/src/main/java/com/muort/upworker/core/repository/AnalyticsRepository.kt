@@ -8,9 +8,13 @@ import com.muort.upworker.core.util.AuthHelper
 import com.muort.upworker.core.util.safeApiCall
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.time.ZoneOffset
 import java.util.*
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -341,12 +345,7 @@ class AnalyticsRepository @Inject constructor(
                 acc.r2Operations?.forEach { g ->
                     val action = g.dimensions?.actionType ?: ""
                     val count = g.sum.requests ?: 0
-                    val isClassB = action.equals("GetObject", ignoreCase = true) ||
-                        action.equals("HeadObject", ignoreCase = true) ||
-                        action.equals("HeadBucket", ignoreCase = true) ||
-                        action.startsWith("Get", ignoreCase = true) ||
-                        action.equals("UsageSummary", ignoreCase = true)
-                    if (isClassB) r2ClassB += count else r2ClassA += count
+                    if (isR2ClassBOperation(action)) r2ClassB += count else r2ClassA += count
                 }
                 // R2 存储
                 acc.r2Storage?.firstOrNull()?.max?.payloadSize?.let { r2Storage = it }
@@ -734,6 +733,640 @@ class AnalyticsRepository @Inject constructor(
                 }
             }
         }
+
+    /**
+     * 获取 Cloudflare 额度使用情况
+     * 先识别账号套餐：Free 按日/月额度，Workers Paid 按每月包含额度。
+     * 各产品查询相互独立，单项失败不会影响其他额度展示。
+     */
+    suspend fun getFreeTierUsage(account: Account): Resource<FreeTierUsageResult> =
+        withContext(Dispatchers.IO) {
+            safeApiCall {
+                val planInfo = fetchAccountPlanInfo(account)
+                val workersPaid = planInfo.workersPaid
+                val today = LocalDate.now(ZoneOffset.UTC).toString()
+                val monthStart = LocalDate.now(ZoneOffset.UTC).withDayOfMonth(1).toString()
+                val dayStart = "${today}T00:00:00Z"
+                val now = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(Date())
+                // 付费套餐的 Workers / KV / D1 / Queues / DO 按每月包含额度统计
+                val periodStart = if (workersPaid) "${monthStart}T00:00:00Z" else dayStart
+                val periodDateStart = if (workersPaid) monthStart else today
+
+                val usage = coroutineScope {
+                    val core = async {
+                        runCatching {
+                            fetchFreeQuotaCore(
+                                account = account,
+                                periodStart = periodStart,
+                                now = now,
+                                periodDateStart = periodDateStart,
+                                periodDateEnd = today,
+                                monthStart = monthStart
+                            )
+                        }.getOrElse { emptyMap<FreeQuotaType, Long>() }
+                    }
+                    val ai = async {
+                        runCatching { fetchFreeQuotaAi(account, dayStart, now) }
+                            .getOrElse { emptyMap<FreeQuotaType, Long>() }
+                    }
+                    val queues = async {
+                        runCatching { fetchFreeQuotaQueues(account, periodStart, now) }
+                            .getOrElse { emptyMap<FreeQuotaType, Long>() }
+                    }
+                    val durableObjects = async {
+                        runCatching {
+                            fetchFreeQuotaDurableObjects(account, periodDateStart, today)
+                        }.getOrElse { emptyMap<FreeQuotaType, Long>() }
+                    }
+                    val doDuration = async {
+                        runCatching {
+                            fetchFreeQuotaDurableObjectDuration(account, periodDateStart, today)
+                        }.getOrElse { emptyMap<FreeQuotaType, Long>() }
+                    }
+                    val pagesFunctions = async {
+                        runCatching { fetchFreeQuotaPagesFunctions(account, periodStart, now) }
+                            .getOrNull()
+                    }
+                    val d1Storage = async {
+                        runCatching { fetchD1DatabaseStats(account).totalStorageBytes }.getOrNull()
+                    }
+
+                    val merged = mutableMapOf<FreeQuotaType, Long>()
+                    merged.putAll(core.await())
+                    merged.putAll(ai.await())
+                    merged.putAll(queues.await())
+                    merged.putAll(durableObjects.await())
+                    merged.putAll(doDuration.await())
+                    // Pages Functions 请求同样计入 Workers 请求额度
+                    pagesFunctions.await()?.let { pagesRequests ->
+                        merged[FreeQuotaType.WORKERS_REQUESTS]?.let { workersRequests ->
+                            merged[FreeQuotaType.WORKERS_REQUESTS] = workersRequests + pagesRequests
+                        }
+                    }
+                    d1Storage.await()?.let { merged[FreeQuotaType.D1_STORAGE] = it }
+                    merged
+                }
+
+                Resource.Success(
+                    FreeTierUsageResult(
+                        items = buildFreeQuotaUsageList(usage, planInfo),
+                        profile = planInfo.profile
+                    )
+                )
+            }
+        }
+
+    /**
+     * 识别账号套餐：Workers Paid 与 Zone 套餐（影响 Pages 构建额度）
+     * 无 Billing Read 权限时返回 known=false，UI 按 Free 套餐参考展示
+     */
+    private suspend fun fetchAccountPlanInfo(account: Account): AccountPlanInfo {
+        return try {
+            val response = api.listSubscriptions(
+                token = AuthHelper.getBearerToken(account),
+                email = AuthHelper.getEmail(account),
+                apiKey = AuthHelper.getGlobalApiKey(account),
+                accountId = account.accountId
+            )
+            val body = response.body()
+            if (!response.isSuccessful || body?.success != true) {
+                Timber.w(
+                    "Failed to fetch subscriptions: %s %s %s",
+                    response.code(),
+                    response.message(),
+                    body?.errors?.joinToString { it.message }
+                )
+                return AccountPlanInfo(known = false)
+            }
+            val subscriptions = body.result.orEmpty()
+                .filterNot { isInactiveSubscription(it.state) }
+            val workersPaid = subscriptions.any { subscription ->
+                val id = subscription.ratePlan?.id?.lowercase(Locale.US).orEmpty()
+                val name = subscription.ratePlan?.name?.lowercase(Locale.US).orEmpty()
+                (id.contains("workers") && id.contains("paid")) ||
+                    (name.contains("workers") && name.contains("paid"))
+            }
+            val zoneTier = subscriptions.fold(ZoneTier.FREE) { current, subscription ->
+                maxOf(current, zoneTierOf(subscription.ratePlan?.id))
+            }
+            AccountPlanInfo(
+                workersPaid = workersPaid,
+                zoneTier = zoneTier,
+                known = true
+            )
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to fetch account subscriptions")
+            AccountPlanInfo(known = false)
+        }
+    }
+
+    private fun isInactiveSubscription(state: String?): Boolean {
+        val normalized = state?.lowercase(Locale.US) ?: return false
+        return normalized in setOf("canceled", "cancelled", "expired", "suspended")
+    }
+
+    private fun zoneTierOf(ratePlanId: String?): ZoneTier {
+        val id = ratePlanId?.lowercase(Locale.US).orEmpty()
+        return when {
+            id.contains("enterprise") -> ZoneTier.ENTERPRISE
+            id.contains("business") -> ZoneTier.BUSINESS
+            id == "pro" || id == "pro_plus" || id.contains("partners_pro") -> ZoneTier.PRO
+            else -> ZoneTier.FREE
+        }
+    }
+
+    /**
+     * Workers / KV / D1 / R2 用量（均为官方已公开的 GraphQL 数据集）
+     */
+    private suspend fun fetchFreeQuotaCore(
+        account: Account,
+        periodStart: String,
+        now: String,
+        periodDateStart: String,
+        periodDateEnd: String,
+        monthStart: String
+    ): Map<FreeQuotaType, Long> {
+        val query = """
+            query FreeTierCore(${'$'}accountTag: string!, ${'$'}periodStart: Time!, ${'$'}now: Time!, ${'$'}periodDateStart: string!, ${'$'}periodDateEnd: string!, ${'$'}monthStart: string!) {
+              viewer {
+                accounts(filter: {accountTag: ${'$'}accountTag}) {
+                  workers: workersInvocationsAdaptive(
+                    limit: 10000,
+                    filter: {datetime_geq: ${'$'}periodStart, datetime_leq: ${'$'}now}
+                  ) {
+                    sum { requests }
+                  }
+                  kv: kvOperationsAdaptiveGroups(
+                    limit: 1000,
+                    filter: {date_geq: ${'$'}periodDateStart, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    sum { requests }
+                    dimensions { actionType }
+                  }
+                  kvStorage: kvStorageAdaptiveGroups(
+                    limit: 1,
+                    filter: {date_geq: ${'$'}periodDateEnd, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    max { byteCount }
+                  }
+                  d1: d1AnalyticsAdaptiveGroups(
+                    limit: 1,
+                    filter: {date_geq: ${'$'}periodDateStart, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    sum { rowsRead rowsWritten }
+                  }
+                  r2Ops: r2OperationsAdaptiveGroups(
+                    limit: 1000,
+                    filter: {date_geq: ${'$'}monthStart, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    sum { requests }
+                    dimensions { actionType }
+                  }
+                  r2Storage: r2StorageAdaptiveGroups(
+                    limit: 1,
+                    filter: {date_geq: ${'$'}periodDateEnd, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    max { payloadSize }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val variables = mapOf(
+            "accountTag" to account.accountId,
+            "periodStart" to periodStart,
+            "now" to now,
+            "periodDateStart" to periodDateStart,
+            "periodDateEnd" to periodDateEnd,
+            "monthStart" to monthStart
+        )
+        val acc = queryFreeTierAccount(account, query, variables) ?: return emptyMap()
+        val result = mutableMapOf<FreeQuotaType, Long>()
+
+        acc.workers?.let { groups ->
+            result[FreeQuotaType.WORKERS_REQUESTS] = groups.sumOf { it.sum?.requests ?: 0L }
+        }
+
+        acc.kv?.let { groups ->
+            var reads = 0L
+            var writes = 0L
+            var deletes = 0L
+            var lists = 0L
+            groups.forEach { group ->
+                val count = group.sum?.requests ?: 0L
+                when (group.dimensions?.actionType?.lowercase(Locale.US)) {
+                    "read" -> reads += count
+                    "write" -> writes += count
+                    "delete" -> deletes += count
+                    "list" -> lists += count
+                    else -> writes += count
+                }
+            }
+            result[FreeQuotaType.KV_READS] = reads
+            result[FreeQuotaType.KV_WRITES] = writes
+            result[FreeQuotaType.KV_DELETES] = deletes
+            result[FreeQuotaType.KV_LISTS] = lists
+        }
+
+        acc.kvStorage?.let { groups ->
+            result[FreeQuotaType.KV_STORAGE] = groups.firstOrNull()?.max?.byteCount ?: 0L
+        }
+
+        acc.d1?.let { groups ->
+            result[FreeQuotaType.D1_ROWS_READ] = groups.sumOf { it.sum?.rowsRead ?: 0L }
+            result[FreeQuotaType.D1_ROWS_WRITTEN] = groups.sumOf { it.sum?.rowsWritten ?: 0L }
+        }
+
+        acc.r2Ops?.let { groups ->
+            var classA = 0L
+            var classB = 0L
+            groups.forEach { group ->
+                val count = group.sum?.requests ?: 0L
+                if (isR2ClassBOperation(group.dimensions?.actionType ?: "")) {
+                    classB += count
+                } else {
+                    classA += count
+                }
+            }
+            result[FreeQuotaType.R2_CLASS_A_OPERATIONS] = classA
+            result[FreeQuotaType.R2_CLASS_B_OPERATIONS] = classB
+        }
+
+        acc.r2Storage?.let { groups ->
+            result[FreeQuotaType.R2_STORAGE] = groups.firstOrNull()?.max?.payloadSize ?: 0L
+        }
+
+        return result
+    }
+
+    /**
+     * Workers AI Neurons 日用量
+     */
+    private suspend fun fetchFreeQuotaAi(
+        account: Account,
+        dayStart: String,
+        now: String
+    ): Map<FreeQuotaType, Long> {
+        val query = """
+            query FreeTierAi(${'$'}accountTag: string!, ${'$'}dayStart: Time!, ${'$'}now: Time!) {
+              viewer {
+                accounts(filter: {accountTag: ${'$'}accountTag}) {
+                  ai: aiInferenceAdaptiveGroups(
+                    limit: 10000,
+                    filter: {datetime_geq: ${'$'}dayStart, datetime_leq: ${'$'}now}
+                  ) {
+                    sum { totalNeurons }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val variables = mapOf(
+            "accountTag" to account.accountId,
+            "dayStart" to dayStart,
+            "now" to now
+        )
+        val acc = queryFreeTierAccount(account, query, variables) ?: return emptyMap()
+        val neurons = acc.ai?.sumOf { (it.sum?.totalNeurons ?: 0.0).toLong() } ?: return emptyMap()
+        return mapOf(FreeQuotaType.WORKERS_AI_NEURONS to neurons)
+    }
+
+    /**
+     * Pages Functions 每日请求数（计入 Workers 免费请求额度）
+     */
+    private suspend fun fetchFreeQuotaPagesFunctions(
+        account: Account,
+        periodStart: String,
+        now: String
+    ): Long? {
+        val query = """
+            query FreeTierPagesFunctions(${'$'}accountTag: string!, ${'$'}periodStart: Time!, ${'$'}now: Time!) {
+              viewer {
+                accounts(filter: {accountTag: ${'$'}accountTag}) {
+                  pages: pagesFunctionsInvocationsAdaptiveGroups(
+                    limit: 10000,
+                    filter: {datetime_geq: ${'$'}periodStart, datetime_leq: ${'$'}now}
+                  ) {
+                    sum { requests }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val variables = mapOf(
+            "accountTag" to account.accountId,
+            "periodStart" to periodStart,
+            "now" to now
+        )
+        val acc = queryFreeTierAccount(account, query, variables) ?: return null
+        return acc.pages?.sumOf { it.sum?.requests ?: 0L }
+    }
+
+    /**
+     * Queues 每日计费操作数
+     */
+    private suspend fun fetchFreeQuotaQueues(
+        account: Account,
+        periodStart: String,
+        now: String
+    ): Map<FreeQuotaType, Long> {
+        val query = """
+            query FreeTierQueues(${'$'}accountTag: string!, ${'$'}periodStart: Time!, ${'$'}now: Time!) {
+              viewer {
+                accounts(filter: {accountTag: ${'$'}accountTag}) {
+                  queues: queueMessageOperationsAdaptiveGroups(
+                    limit: 10000,
+                    filter: {datetime_geq: ${'$'}periodStart, datetime_leq: ${'$'}now}
+                  ) {
+                    sum { billableOperations }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val variables = mapOf(
+            "accountTag" to account.accountId,
+            "periodStart" to periodStart,
+            "now" to now
+        )
+        val acc = queryFreeTierAccount(account, query, variables) ?: return emptyMap()
+        val operations = acc.queues?.sumOf { it.sum?.billableOperations ?: 0L } ?: return emptyMap()
+        return mapOf(FreeQuotaType.QUEUES_OPERATIONS to operations)
+    }
+
+    /**
+     * Durable Objects 每日请求数与当前存储量
+     */
+    private suspend fun fetchFreeQuotaDurableObjects(
+        account: Account,
+        periodDateStart: String,
+        periodDateEnd: String
+    ): Map<FreeQuotaType, Long> {
+        val query = """
+            query FreeTierDurableObjects(${'$'}accountTag: string!, ${'$'}periodDateStart: string!, ${'$'}periodDateEnd: string!) {
+              viewer {
+                accounts(filter: {accountTag: ${'$'}accountTag}) {
+                  doRequests: durableObjectsInvocationsAdaptiveGroups(
+                    limit: 10000,
+                    filter: {date_geq: ${'$'}periodDateStart, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    sum { requests }
+                  }
+                  doStorage: durableObjectsStorageGroups(
+                    limit: 1,
+                    filter: {date_geq: ${'$'}periodDateEnd, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    max { storedBytes }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val variables = mapOf(
+            "accountTag" to account.accountId,
+            "periodDateStart" to periodDateStart,
+            "periodDateEnd" to periodDateEnd
+        )
+        val acc = queryFreeTierAccount(account, query, variables) ?: return emptyMap()
+        val result = mutableMapOf<FreeQuotaType, Long>()
+        acc.doRequests?.let { groups ->
+            result[FreeQuotaType.DURABLE_OBJECTS_REQUESTS] = groups.sumOf { it.sum?.requests ?: 0L }
+        }
+        acc.doStorage?.let { groups ->
+            result[FreeQuotaType.DURABLE_OBJECTS_STORAGE] =
+                groups.firstOrNull()?.max?.storedBytes ?: 0L
+        }
+        return result
+    }
+
+    /**
+     * Durable Objects 每日 GB-s 时长
+     */
+    private suspend fun fetchFreeQuotaDurableObjectDuration(
+        account: Account,
+        periodDateStart: String,
+        periodDateEnd: String
+    ): Map<FreeQuotaType, Long> {
+        val query = """
+            query FreeTierDurableObjectDuration(${'$'}accountTag: string!, ${'$'}periodDateStart: string!, ${'$'}periodDateEnd: string!) {
+              viewer {
+                accounts(filter: {accountTag: ${'$'}accountTag}) {
+                  doDuration: durableObjectsInvocationsAdaptiveGroups(
+                    limit: 10000,
+                    filter: {date_geq: ${'$'}periodDateStart, date_leq: ${'$'}periodDateEnd}
+                  ) {
+                    sum { gbSeconds }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val variables = mapOf(
+            "accountTag" to account.accountId,
+            "periodDateStart" to periodDateStart,
+            "periodDateEnd" to periodDateEnd
+        )
+        val acc = queryFreeTierAccount(account, query, variables) ?: return emptyMap()
+        val gbSeconds = acc.doDuration?.sumOf { (it.sum?.gbSeconds ?: 0.0).toLong() }
+            ?: return emptyMap()
+        return mapOf(FreeQuotaType.DURABLE_OBJECTS_DURATION to gbSeconds)
+    }
+
+    /**
+     * 执行免费额度 GraphQL 查询，失败时返回 null（不影响其他额度）
+     */
+    private suspend fun queryFreeTierAccount(
+        account: Account,
+        query: String,
+        variables: Map<String, Any>
+    ): FreeTierAccount? {
+        val response = api.queryFreeTierUsage(
+            token = AuthHelper.getBearerToken(account),
+            email = AuthHelper.getEmail(account),
+            apiKey = AuthHelper.getGlobalApiKey(account),
+            request = AnalyticsGraphQLRequest(query = query, variables = variables)
+        )
+        if (!response.isSuccessful) {
+            Timber.w("Free tier query failed: ${response.code()} ${response.message()}")
+            return null
+        }
+        val body = response.body()
+        if (body?.errors?.isNotEmpty() == true) {
+            Timber.w("Free tier query errors: ${body.errors.joinToString { it.message }}")
+            return null
+        }
+        return body?.data?.viewer?.accounts?.firstOrNull()
+    }
+
+    /**
+     * 按账号套餐构建完整额度列表（未获取到用量的项 usage 为 null）
+     */
+    private fun buildFreeQuotaUsageList(
+        usage: Map<FreeQuotaType, Long>,
+        planInfo: AccountPlanInfo
+    ): List<FreeQuotaUsageItem> {
+        val gb = 1024L * 1024L * 1024L
+        val paid = planInfo.workersPaid
+        val day = FreeQuotaPeriod.DAY
+        val month = FreeQuotaPeriod.MONTH
+        val pagesBuildsLimit = when (planInfo.zoneTier) {
+            ZoneTier.PRO -> 5_000L
+            ZoneTier.BUSINESS, ZoneTier.ENTERPRISE -> 20_000L
+            ZoneTier.FREE -> 500L
+        }
+
+        return listOf(
+            freeQuota(
+                FreeQuotaType.WORKERS_REQUESTS, usage,
+                if (paid) 10_000_000L else 100_000L, FreeQuotaUnit.REQUESTS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.WORKERS_AI_NEURONS, usage,
+                10_000L, FreeQuotaUnit.NEURONS, day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.KV_READS, usage,
+                if (paid) 10_000_000L else 100_000L, FreeQuotaUnit.OPERATIONS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.KV_WRITES, usage,
+                if (paid) 1_000_000L else 1_000L, FreeQuotaUnit.OPERATIONS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.KV_DELETES, usage,
+                if (paid) 1_000_000L else 1_000L, FreeQuotaUnit.OPERATIONS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.KV_LISTS, usage,
+                if (paid) 1_000_000L else 1_000L, FreeQuotaUnit.OPERATIONS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.KV_STORAGE, usage,
+                gb, FreeQuotaUnit.BYTES, null, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.D1_ROWS_READ, usage,
+                if (paid) 25_000_000_000L else 5_000_000L, FreeQuotaUnit.ROWS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.D1_ROWS_WRITTEN, usage,
+                if (paid) 50_000_000L else 100_000L, FreeQuotaUnit.ROWS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.D1_STORAGE, usage,
+                5L * gb, FreeQuotaUnit.BYTES, null, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.R2_STORAGE, usage,
+                10L * gb, FreeQuotaUnit.BYTES, null, hardLimit = false
+            ),
+            freeQuota(
+                FreeQuotaType.R2_CLASS_A_OPERATIONS, usage,
+                1_000_000L, FreeQuotaUnit.OPERATIONS, month, hardLimit = false
+            ),
+            freeQuota(
+                FreeQuotaType.R2_CLASS_B_OPERATIONS, usage,
+                10_000_000L, FreeQuotaUnit.OPERATIONS, month, hardLimit = false
+            ),
+            freeQuota(
+                FreeQuotaType.QUEUES_OPERATIONS, usage,
+                if (paid) 1_000_000L else 10_000L, FreeQuotaUnit.OPERATIONS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.DURABLE_OBJECTS_REQUESTS, usage,
+                if (paid) 1_000_000L else 100_000L, FreeQuotaUnit.REQUESTS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.DURABLE_OBJECTS_DURATION, usage,
+                if (paid) 400_000L else 13_000L, FreeQuotaUnit.GB_SECONDS,
+                if (paid) month else day, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.DURABLE_OBJECTS_STORAGE, usage,
+                5L * gb, FreeQuotaUnit.BYTES, null, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.VECTORIZE_QUERIED_DIMENSIONS, usage,
+                if (paid) 50_000_000L else 30_000_000L, FreeQuotaUnit.DIMENSIONS,
+                month, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.VECTORIZE_STORED_DIMENSIONS, usage,
+                if (paid) 10_000_000L else 5_000_000L, FreeQuotaUnit.DIMENSIONS,
+                month, hardLimit = !paid
+            ),
+            freeQuota(
+                FreeQuotaType.PAGES_BUILDS, usage,
+                pagesBuildsLimit, FreeQuotaUnit.BUILDS, month, hardLimit = true
+            ),
+            freeQuota(
+                FreeQuotaType.WORKERS_BUILDS_MINUTES, usage,
+                if (paid) 6_000L else 3_000L, FreeQuotaUnit.MINUTES,
+                month, hardLimit = !paid
+            )
+        )
+    }
+
+    private fun freeQuota(
+        type: FreeQuotaType,
+        usage: Map<FreeQuotaType, Long>,
+        limit: Long,
+        unit: FreeQuotaUnit,
+        period: FreeQuotaPeriod? = null,
+        hardLimit: Boolean = true
+    ): FreeQuotaUsageItem =
+        FreeQuotaUsageItem(type, usage[type], limit, unit, period, hardLimit)
+
+    /**
+     * 账号套餐信息
+     */
+    private data class AccountPlanInfo(
+        val workersPaid: Boolean = false,
+        val zoneTier: ZoneTier = ZoneTier.FREE,
+        val known: Boolean = false
+    ) {
+        val profile: QuotaPlanProfile
+            get() = when {
+                !known -> QuotaPlanProfile.UNKNOWN
+                workersPaid -> QuotaPlanProfile.WORKERS_PAID
+                zoneTier != ZoneTier.FREE -> QuotaPlanProfile.MIXED
+                else -> QuotaPlanProfile.FREE
+            }
+    }
+
+    /**
+     * Zone 套餐等级，用于 Pages 构建额度
+     */
+    private enum class ZoneTier {
+        FREE,
+        PRO,
+        BUSINESS,
+        ENTERPRISE
+    }
+
+    /**
+     * R2 操作分类：GetObject / HeadObject 等读取类为 B 类，其余为 A 类
+     */
+    private fun isR2ClassBOperation(action: String): Boolean {
+        val normalized = action.lowercase(Locale.US)
+        return normalized == "getobject" ||
+            normalized == "headobject" ||
+            normalized == "headbucket" ||
+            normalized.startsWith("get") ||
+            normalized == "usagesummary"
+    }
 
     /**
      * 构建账户分析 GraphQL 查询（每个 Zone 两个别名查询：z{n} 当前期、p{n} 上一期）

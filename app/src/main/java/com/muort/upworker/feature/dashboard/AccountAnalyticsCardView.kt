@@ -15,11 +15,17 @@ import com.github.mikephil.charting.data.LineData
 import com.github.mikephil.charting.data.LineDataSet
 import com.muort.upworker.R
 import com.muort.upworker.core.model.AccountAnalyticsOverview
+import com.muort.upworker.core.model.FreeQuotaPeriod
+import com.muort.upworker.core.model.FreeQuotaType
+import com.muort.upworker.core.model.FreeQuotaUnit
+import com.muort.upworker.core.model.FreeQuotaUsageItem
+import com.muort.upworker.core.model.QuotaPlanProfile
 import com.muort.upworker.core.model.RegionStatItem
 import com.muort.upworker.core.model.TimeSeriesPoint
 import com.muort.upworker.core.model.TimeRange
 import com.muort.upworker.databinding.CardAccountAnalyticsBinding
 import com.muort.upworker.databinding.ItemNetworkStatBinding
+import com.muort.upworker.databinding.ItemQuotaStatBinding
 import com.muort.upworker.databinding.ItemRegionStatBinding
 import timber.log.Timber
 
@@ -144,7 +150,7 @@ class AccountAnalyticsCardView @JvmOverloads constructor(
     }
 
     private fun setupSwitch() {
-        val isEnabled = prefs.getBoolean(KEY_ANALYTICS_ENABLED, true)
+        val isEnabled = prefs.getBoolean(KEY_ANALYTICS_ENABLED, false)
         binding.analyticsSwitch.isChecked = isEnabled
         updateVisibility(isEnabled)
 
@@ -157,6 +163,7 @@ class AccountAnalyticsCardView @JvmOverloads constructor(
 
     private fun updateVisibility(isEnabled: Boolean) {
         binding.analyticsMainContainer.visibility = if (isEnabled) View.VISIBLE else View.GONE
+        binding.analyticsTimeRangeChipGroup.visibility = if (isEnabled) View.VISIBLE else View.GONE
         binding.analyticsStatusIndicator.visibility = if (isEnabled) View.VISIBLE else View.GONE
         binding.analyticsStatusText.visibility = if (isEnabled) View.VISIBLE else View.GONE
         binding.analyticsRefreshButton.visibility = if (isEnabled) View.VISIBLE else View.GONE
@@ -214,6 +221,7 @@ class AccountAnalyticsCardView @JvmOverloads constructor(
         updateNetworkStats(overview)
         updateRegionStats(overview)
         updateStorageStats(overview)
+        updateFreeTierStats(overview)
     }
 
     private fun updateMetrics(overview: AccountAnalyticsOverview) {
@@ -583,6 +591,134 @@ class AccountAnalyticsCardView @JvmOverloads constructor(
         binding.analyticsKvWritesText.text = formatNumber(overview.kvWrites)
         binding.analyticsKvStorageText.text = formatBytes(overview.kvStorageBytes)
         binding.analyticsKvCountText.text = formatNumber(overview.kvNamespaceCount.toLong())
+    }
+
+    /**
+     * 渲染免费额度使用情况：名称 | 已用 / 额度 | 使用率条形图
+     * 进度条样式与网络区块保持一致；硬限制 ≥90% 标红，计费额度 ≥70% 标橙
+     */
+    private fun updateFreeTierStats(overview: AccountAnalyticsOverview) {
+        val items = overview.freeTierUsages
+        val visible = items.isNotEmpty()
+        binding.analyticsFreeTierSectionTitle.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.analyticsFreeTierHintText.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.analyticsFreeTierContainer.visibility = if (visible) View.VISIBLE else View.GONE
+
+        val container = binding.analyticsFreeTierContainer
+        container.removeAllViews()
+        if (!visible) return
+
+        updateFreeTierHeader(overview.quotaProfile)
+        val inflater = LayoutInflater.from(context)
+        items.forEach { item ->
+            val row = ItemQuotaStatBinding.inflate(inflater, container, false)
+            row.quotaStatName.text = formatFreeQuotaLabel(item)
+            row.quotaStatValue.text = formatFreeQuotaValue(item)
+
+            val ratio = item.usage?.let { usage ->
+                if (item.limit > 0) (usage.toDouble() / item.limit.toDouble()).coerceIn(0.0, 1.0) else 0.0
+            } ?: 0.0
+            // 硬限制超出后标红；按量计费的额度即使超出也只标橙，避免误导为服务中断
+            val barColor = when {
+                ratio >= 0.9 && item.hardLimit -> context.getColor(R.color.md_theme_error)
+                ratio >= 0.7 -> context.getColor(R.color.md_theme_tertiary)
+                else -> context.getColor(android.R.color.holo_green_dark)
+            }
+
+            val track = row.quotaStatBarFilled.parent as android.view.ViewGroup
+            row.quotaStatBarFilled.backgroundTintList = ColorStateList.valueOf(barColor)
+            track.post {
+                val width = if (item.usage == null) 0 else (track.width * ratio).toInt()
+                row.quotaStatBarFilled.layoutParams = android.widget.FrameLayout.LayoutParams(
+                    width.coerceAtLeast(if (width > 0) 6 else 0),
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            container.addView(row.root)
+        }
+    }
+
+    private fun updateFreeTierHeader(profile: QuotaPlanProfile) {
+        binding.analyticsFreeTierSectionTitle.setText(
+            when (profile) {
+                QuotaPlanProfile.FREE -> R.string.free_tier_section_title
+                QuotaPlanProfile.WORKERS_PAID -> R.string.free_tier_section_title_paid
+                QuotaPlanProfile.MIXED -> R.string.free_tier_section_title_mixed
+                QuotaPlanProfile.UNKNOWN -> R.string.free_tier_section_title_unknown
+            }
+        )
+        binding.analyticsFreeTierHintText.setText(
+            when (profile) {
+                QuotaPlanProfile.FREE -> R.string.free_tier_hint
+                QuotaPlanProfile.WORKERS_PAID -> R.string.free_tier_hint_paid
+                QuotaPlanProfile.MIXED -> R.string.free_tier_hint_mixed
+                QuotaPlanProfile.UNKNOWN -> R.string.free_tier_hint_unknown
+            }
+        )
+    }
+
+    private fun formatFreeQuotaLabel(item: FreeQuotaUsageItem): String {
+        val base = context.getString(freeQuotaLabelRes(item.type))
+        val periodRes = when (item.period) {
+            FreeQuotaPeriod.DAY -> R.string.free_quota_period_day
+            FreeQuotaPeriod.MONTH -> R.string.free_quota_period_month
+            null -> return base
+        }
+        return context.getString(
+            R.string.free_quota_label_with_period,
+            base,
+            context.getString(periodRes)
+        )
+    }
+
+    private fun freeQuotaLabelRes(type: FreeQuotaType): Int = when (type) {
+        FreeQuotaType.WORKERS_REQUESTS -> R.string.free_quota_workers_requests
+        FreeQuotaType.WORKERS_AI_NEURONS -> R.string.free_quota_workers_ai_neurons
+        FreeQuotaType.KV_READS -> R.string.free_quota_kv_reads
+        FreeQuotaType.KV_WRITES -> R.string.free_quota_kv_writes
+        FreeQuotaType.KV_DELETES -> R.string.free_quota_kv_deletes
+        FreeQuotaType.KV_LISTS -> R.string.free_quota_kv_lists
+        FreeQuotaType.KV_STORAGE -> R.string.free_quota_kv_storage
+        FreeQuotaType.D1_ROWS_READ -> R.string.free_quota_d1_rows_read
+        FreeQuotaType.D1_ROWS_WRITTEN -> R.string.free_quota_d1_rows_written
+        FreeQuotaType.D1_STORAGE -> R.string.free_quota_d1_storage
+        FreeQuotaType.R2_STORAGE -> R.string.card_r2
+        FreeQuotaType.R2_CLASS_A_OPERATIONS -> R.string.free_quota_r2_class_a
+        FreeQuotaType.R2_CLASS_B_OPERATIONS -> R.string.free_quota_r2_class_b
+        FreeQuotaType.QUEUES_OPERATIONS -> R.string.free_quota_queues_operations
+        FreeQuotaType.DURABLE_OBJECTS_REQUESTS -> R.string.free_quota_do_requests
+        FreeQuotaType.DURABLE_OBJECTS_DURATION -> R.string.free_quota_do_duration
+        FreeQuotaType.DURABLE_OBJECTS_STORAGE -> R.string.free_quota_do_storage
+        FreeQuotaType.VECTORIZE_QUERIED_DIMENSIONS -> R.string.free_quota_vectorize_queried
+        FreeQuotaType.VECTORIZE_STORED_DIMENSIONS -> R.string.free_quota_vectorize_stored
+        FreeQuotaType.PAGES_BUILDS -> R.string.free_quota_pages_builds
+        FreeQuotaType.WORKERS_BUILDS_MINUTES -> R.string.free_quota_workers_builds
+    }
+
+    private fun formatFreeQuotaValue(item: FreeQuotaUsageItem): String {
+        val usage = item.usage?.let { formatQuotaAmount(it, item.unit) }
+            ?: context.getString(R.string.free_quota_unavailable)
+        val limit = formatQuotaAmount(item.limit, item.unit)
+        val unitText = when (item.unit) {
+            FreeQuotaUnit.BYTES -> null
+            FreeQuotaUnit.GB_SECONDS -> "GB-s"
+            FreeQuotaUnit.MINUTES -> context.getString(R.string.lbl_minute_short)
+            FreeQuotaUnit.REQUESTS -> context.getString(R.string.free_quota_unit_requests)
+            FreeQuotaUnit.OPERATIONS -> context.getString(R.string.free_quota_unit_operations)
+            FreeQuotaUnit.ROWS -> context.getString(R.string.free_quota_unit_rows)
+            FreeQuotaUnit.NEURONS -> context.getString(R.string.free_quota_unit_neurons)
+            FreeQuotaUnit.DIMENSIONS -> context.getString(R.string.free_quota_unit_dimensions)
+            FreeQuotaUnit.BUILDS -> context.getString(R.string.free_quota_unit_builds)
+        }
+        return if (unitText != null) {
+            context.getString(R.string.free_quota_value_with_unit, usage, limit, unitText)
+        } else {
+            context.getString(R.string.free_quota_value, usage, limit)
+        }
+    }
+
+    private fun formatQuotaAmount(value: Long, unit: FreeQuotaUnit): String {
+        return if (unit == FreeQuotaUnit.BYTES) formatBytes(value) else formatNumber(value)
     }
 
     private fun formatNumber(value: Long): String {

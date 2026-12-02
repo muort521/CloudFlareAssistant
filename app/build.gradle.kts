@@ -35,8 +35,8 @@ android {
         applicationId = "com.muort.upworker"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2611301
-        versionName = "7.8.8"
+        versionCode = 2612021
+        versionName = "7.8.9"
         
         vectorDrawables { 
             useSupportLibrary = true
